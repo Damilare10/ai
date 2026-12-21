@@ -4,11 +4,31 @@ import config
 import time
 import utils
 import random
+from threading import Event
 
 logger = logging.getLogger(__name__)
 
 # TwitterAPI.io base URL
 TWITTERAPI_BASE = "https://api.twitterapi.io"
+
+# The shutdown applies to the service, not to a particular user or key.
+_twitterapi_retired = Event()
+_RETIRED_ERROR = "Error: TwitterAPI.io has shut down. No further fallback is available."
+
+
+def _check_shutdown(response):
+    if response.status_code != 410:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict) or body.get("code") != "service_discontinued":
+        return False
+    _twitterapi_retired.set()
+    logger.warning("TwitterAPI.io has shut down (HTTP 410). Disabling this fallback for this process.")
+    return True
+
 
 def extract_tweet_for_ai(x_url: str) -> str:
     """
@@ -83,18 +103,22 @@ def get_tweet_text(tweet_id: str, user_id: int = None, tweet_url: str = None) ->
             logger.info(f"✅ Successfully fetched tweet {tweet_id} via vxtwitter")
             return result
         else:
-            logger.warning(f"⚠️ vxtwitter failed for tweet {tweet_id}: {result}. Falling back to TwitterAPI.io")
+            logger.warning(f"⚠️ vxtwitter failed for tweet {tweet_id}: {result}")
 
     # Fallback to TwitterAPI.io
+    if _twitterapi_retired.is_set():
+        return _RETIRED_ERROR
     creds = utils.get_scraping_credentials(user_id)
 
     if not creds:
-        return "Error: No scraping accounts configured. Please add a TwitterAPI.io key in Settings."
+        return "Error: No fallback configured. Provide a full tweet URL for vxtwitter."
 
     random.shuffle(creds)
     errors = []
 
     for attempt, cred in enumerate(creds):
+        if _twitterapi_retired.is_set():
+            return _RETIRED_ERROR
         if attempt > 0:
             time.sleep(2)
 
@@ -104,7 +128,7 @@ def get_tweet_text(tweet_id: str, user_id: int = None, tweet_url: str = None) ->
             continue
 
         key_hint = api_key[:6] + "..."
-        logger.info(f"🔄 User {user_id}: Fetching tweet {tweet_id} via TwitterAPI.io (Key: {key_hint})")
+        logger.info(f"🔄 User {user_id}: Fetching tweet {tweet_id} via TwitterAPI.io")
 
         try:
             response = requests.get(
@@ -113,6 +137,9 @@ def get_tweet_text(tweet_id: str, user_id: int = None, tweet_url: str = None) ->
                 params={"tweet_ids": tweet_id},
                 timeout=15
             )
+
+            if _check_shutdown(response):
+                return _RETIRED_ERROR
 
             if response.status_code == 429:
                 logger.warning(f"⚠️ Rate limit hit (Key: {key_hint})")
@@ -242,7 +269,7 @@ def get_tweets_batch(tweet_ids: list[str], user_id: int = None, rotation_index: 
         if vxtwitter_results:
             logger.info(f"✅ vxtwitter batch: {len(vxtwitter_results)}/{len(tweet_ids)} tweets fetched individually")
         if len(failed_ids) == len(tweet_ids):
-            logger.warning("All vxtwitter calls failed - falling back to TwitterAPI.io")
+            logger.warning("All vxtwitter calls failed")
         
         if results:
             logger.info(f"✅ vxtwitter batch: {len(results)}/{len(tweet_ids)} tweets fetched individually")
@@ -250,6 +277,8 @@ def get_tweets_batch(tweet_ids: list[str], user_id: int = None, rotation_index: 
             return results  # All success via vxtwitter!
     
     # ----- Fallback: TwitterAPI.io for remaining failures -----
+    if _twitterapi_retired.is_set():
+        return results
     if not failed_ids:
         failed_ids = tweet_ids
     
@@ -269,6 +298,8 @@ def get_tweets_batch(tweet_ids: list[str], user_id: int = None, rotation_index: 
     total_attempts = len(attempt_order)
 
     for idx in attempt_order:
+        if _twitterapi_retired.is_set():
+            return results
         cred = creds[idx]
         api_key = cred.get("api_key", "").strip()
         if not api_key:
@@ -276,7 +307,7 @@ def get_tweets_batch(tweet_ids: list[str], user_id: int = None, rotation_index: 
             continue
 
         key_hint = api_key[:6] + "..."
-        logger.info(f"🔄 User {user_id}: Batch ({len(failed_ids)} tweets) via Account #{idx+1} (Key: {key_hint})")
+        logger.info(f"🔄 User {user_id}: Batch ({len(failed_ids)} tweets) via Account #{idx+1}")
 
         try:
             # TwitterAPI.io supports comma-separated IDs in a single request
@@ -287,6 +318,10 @@ def get_tweets_batch(tweet_ids: list[str], user_id: int = None, rotation_index: 
                 params={"tweet_ids": ids_param},
                 timeout=20
             )
+
+            if _check_shutdown(response):
+                # _all_failed would make the caller wait 15 minutes and retry.
+                return results
 
             if response.status_code == 429:
                 logger.warning(f"⚠️ Rate limit (Key: {key_hint}). Failing over...")
